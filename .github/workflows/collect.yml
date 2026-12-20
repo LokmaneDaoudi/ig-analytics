@@ -29,30 +29,45 @@ jobs:
 
       - run: pip install -r requirements.txt
 
+      # Refresh the 60-day token when the last refresh is 5+ days old. Needs a PAT with
+      # "Secrets: read/write" on this repo stored as GH_PAT. Runs before collection so a
+      # collection failure can't block it. Date-based (not clock-based) because GitHub
+      # throttles the 2-hourly cron to a few runs a day at unpredictable times.
+      - name: Refresh token
+        continue-on-error: true
+        env:
+          IG_TOKEN: ${{ secrets.IG_TOKEN }}
+          GH_TOKEN: ${{ secrets.GH_PAT }}
+        run: |
+          if [ -z "$GH_TOKEN" ]; then
+            echo "::warning::GH_PAT is not set, so IG_TOKEN will not auto-refresh and expires 60 days after it was issued."
+            exit 0
+          fi
+          STAMP=data/token_refreshed.txt
+          LAST=$(cat "$STAMP" 2>/dev/null || echo 1970-01-01)
+          AGE=$(( ( $(date -u +%s) - $(date -u -d "$LAST" +%s) ) / 86400 ))
+          if [ "$AGE" -lt 5 ]; then
+            echo "Token refreshed $AGE day(s) ago, skipping."
+            exit 0
+          fi
+          NEW=$(python collect.py --refresh-token)
+          echo "::add-mask::$NEW"
+          gh secret set IG_TOKEN --body "$NEW" --repo "$GITHUB_REPOSITORY"
+          date -u +%F > "$STAMP"
+          echo "Token refreshed."
+
       - name: Collect data
         env:
           IG_TOKEN: ${{ secrets.IG_TOKEN }}
           BACKFILL_DAYS: ${{ inputs.backfill_days }}
         run: python collect.py --backfill "${BACKFILL_DAYS:-0}"
 
-      # Optional: refresh the 60-day token weekly. Needs a PAT with "secrets" write
-      # access stored as the GH_PAT secret; skipped when GH_PAT is not set.
-      - name: Refresh token (Mondays, first run of the day)
-        env:
-          IG_TOKEN: ${{ secrets.IG_TOKEN }}
-          GH_TOKEN: ${{ secrets.GH_PAT }}
-        run: |
-          if [ -n "$GH_TOKEN" ] && [ "$(date -u +%u)" = "1" ] && [ "$(date -u +%H)" -lt 2 ]; then
-            NEW=$(python collect.py --refresh-token)
-            echo "::add-mask::$NEW"
-            gh secret set IG_TOKEN --body "$NEW" --repo "$GITHUB_REPOSITORY"
-          fi
-
       - name: Commit data
         run: |
           git config user.name "analytics-bot"
           git config user.email "analytics-bot@users.noreply.github.com"
           git add data/*.csv
+          [ -f data/token_refreshed.txt ] && git add data/token_refreshed.txt
           if git diff --cached --quiet; then
             echo "No changes"
           else

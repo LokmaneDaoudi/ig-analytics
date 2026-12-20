@@ -25,7 +25,9 @@ python -m http.server 8765   # open http://localhost:8765
 
 ## Keeping it alive
 - Tokens last 60 days. Either set a reminder, or add a `GH_PAT` secret (fine-grained PAT with
-  *Secrets: read/write* on this repo) and the workflow refreshes the token every Monday.
+  *Secrets: read/write* on this repo) and the workflow refreshes the token whenever the last refresh
+  (recorded in `data/token_refreshed.txt`) is 5+ days old. Without `GH_PAT`, every run logs a warning.
+- An expired token can't be refreshed: generate a new one in the Meta app and replace the `IG_TOKEN` secret.
 - The dashboard shows a banner if data is more than 6 hours old.
 - GitHub emails you when a workflow run fails.
 
