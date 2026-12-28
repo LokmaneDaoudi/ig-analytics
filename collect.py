@@ -139,8 +139,8 @@ def breakdown_for_day(token, account_id, metric, names, day):
     raise last
 
 
-def follower_estimates(token, account_id, current):
-    """Rebuild past daily follower totals from the API's daily net-change series (last 30 days)."""
+def follower_gains(token, account_id):
+    """New followers per day for the last 30 days. Unfollows are not subtracted."""
     end = now_utc()
     try:
         d = api_get(f"{account_id}/insights", token, metric="follower_count", period="day",
@@ -148,14 +148,37 @@ def follower_estimates(token, account_id, current):
         values = d["data"][0]["values"]
     except Exception as e:
         print(f"  warn: follower_count history unavailable: {e}", file=sys.stderr)
-        return {}, {}
-    est, raw, running = {}, {}, current
-    for v in sorted(values, key=lambda v: v["end_time"], reverse=True):
-        day = (parse_ts(v["end_time"]) - timedelta(days=1)).date().isoformat()  # end_time is the day's close
-        est[day] = running
-        raw[day] = v.get("value", 0)
-        running -= v.get("value", 0)
-    return est, raw
+        return {}
+    # end_time is the day's close
+    return {(parse_ts(v["end_time"]) - timedelta(days=1)).date().isoformat(): v.get("value", 0) for v in values}
+
+
+def estimate_followers(known, gains):
+    """Estimate totals for days that have a gain but no known total. Both arguments are keyed by ISO date.
+
+    Between two known totals, unfollows are the gains that the net change doesn't account for, spread
+    evenly over the gap. Before the first known total they can't be worked out, so they are ignored."""
+    est = {}
+    anchors = sorted(known)
+    if not anchors:
+        return est
+    for start, end in zip(anchors, anchors[1:]):
+        first = datetime.fromisoformat(start).date()
+        n = (datetime.fromisoformat(end).date() - first).days
+        days = [(first + timedelta(days=i)).isoformat() for i in range(1, n + 1)]
+        unfollows = sum(gains.get(d, 0) for d in days) - (known[end] - known[start])
+        total = known[start]
+        for i, d in enumerate(days[:-1], 1):
+            total += gains.get(d, 0)
+            if d in gains:
+                est[d] = round(total - unfollows * i / n)
+    day, total = datetime.fromisoformat(anchors[0]).date(), known[anchors[0]]
+    while day.isoformat() in gains:
+        total -= gains[day.isoformat()]
+        day -= timedelta(days=1)
+        if day.isoformat() in gains:
+            est[day.isoformat()] = total
+    return est
 
 
 def follows_for_day(token, account_id, day):
@@ -182,7 +205,11 @@ def collect_account(token, account_id, backfill=0):
     fetched = iso(now_utc())
     today = now_utc().date()
     days = [today - timedelta(days=i) for i in range(max(backfill, 2) - 1, -1, -1)]
-    est, raw = follower_estimates(token, account_id, me.get("followers_count", 0)) if backfill > 2 else ({}, {})
+    raw = follower_gains(token, account_id) if backfill > 2 else {}
+    known = {d: int(r["followers"]) for d, r in existing.items() if r.get("followers")}
+    if "followers_count" in me:
+        known.update({d.isoformat(): me["followers_count"] for d in days[-2:]})
+    est = estimate_followers(known, raw)
     for day in days:
         key = day.isoformat()
         is_recent = day >= today - timedelta(days=1)
