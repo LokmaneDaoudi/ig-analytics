@@ -11,12 +11,12 @@ python -m http.server 8765   # open http://localhost:8765
 
 ## Go live
 1. **Instagram account** must be Creator or Business (Settings → Account type).
-2. **Meta app:** developers.facebook.com → create app → add the *Instagram API* product → choose
-   *API setup with Instagram login*. Add your Instagram account as an Instagram tester and accept the
-   invite in the Instagram app (Settings → Website permissions → Tester invites).
-3. **Token:** in the app's Instagram API setup, generate a token for your account with the
-   `instagram_business_basic` and `instagram_business_manage_insights` permissions. Exchange it for a
-   long-lived token if the page offers it (valid 60 days).
+2. **Meta app:** developers.facebook.com → create an app with the *Manage messaging & content on
+   Instagram* use case, owned by a business portfolio. Under *API setup with Unified login*, add your
+   Instagram account as a tester and accept the invite in Instagram on the web (Settings → Website
+   permissions → Apps and websites → Tester invites).
+3. **Token:** in the same setup page, generate a token for your account with the `instagram_basic` and
+   `instagram_manage_insights` permissions. Meta lists this system-user token as never expiring.
 4. **GitHub:** create a repo, push this folder, then Settings → Secrets and variables → Actions →
    new secret `IG_TOKEN` = your token.
 5. **Pages:** Settings → Pages → deploy from branch `main`, folder `/ (root)`.
@@ -24,10 +24,10 @@ python -m http.server 8765   # open http://localhost:8765
    `https://<username>.github.io/<repo>/`.
 
 ## Keeping it alive
-- Tokens last 60 days. Either set a reminder, or add a `GH_PAT` secret (fine-grained PAT with
-  *Secrets: read/write* on this repo) and the workflow refreshes the token whenever the last refresh
-  (recorded in `data/token_refreshed.txt`) is 5+ days old. Without `GH_PAT`, every run logs a warning.
-- An expired token can't be refreshed: generate a new one in the Meta app and replace the `IG_TOKEN` secret.
+- The token stops working if the app is removed from the business portfolio or the Instagram account
+  moves to another one. If runs fail with an access token error, generate a new token and replace the
+  `IG_TOKEN` secret.
+- If the token covers several Instagram accounts, set `IG_USER_ID` for the *Collect data* step.
 - The dashboard shows a banner if data is more than 6 hours old.
 - GitHub emails you when a workflow run fails.
 

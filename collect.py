@@ -4,7 +4,9 @@
 Usage:
     IG_TOKEN=... python collect.py            # real collection
     python collect.py --demo                  # write synthetic data for previewing the dashboard
-    IG_TOKEN=... python collect.py --refresh-token   # print a refreshed long-lived token
+
+IG_TOKEN is a system-user token from Meta's "Instagram API with Unified Login" setup.
+Set IG_USER_ID too if the token covers more than one Instagram account.
 """
 import argparse
 import csv
@@ -17,8 +19,8 @@ from pathlib import Path
 
 import requests
 
-API_VERSION = os.environ.get("IG_API_VERSION", "v21.0")
-BASE = f"https://graph.instagram.com/{API_VERSION}"
+API_VERSION = os.environ.get("IG_API_VERSION", "v27.0")
+BASE = f"https://graph.facebook.com/{API_VERSION}"
 DATA = Path(__file__).parent / "data"
 
 ACCOUNT_FIELDS = ["date", "followers", "media_count", "reach", "views",
@@ -85,11 +87,24 @@ def api_get(path, token, **params):
     raise RuntimeError(f"Gave up on {path} after retries")
 
 
+def resolve_account_id(token):
+    """With a system-user token, /me is the system user, so look up the Instagram account it covers."""
+    explicit = os.environ.get("IG_USER_ID")
+    if explicit:
+        return explicit
+    accounts = api_get("me/assigned_instagram_accounts", token, fields="id,username").get("data", [])
+    if len(accounts) != 1:
+        found = ", ".join(f"@{a.get('username')} ({a['id']})" for a in accounts) or "none"
+        sys.exit(f"Expected the token to cover exactly one Instagram account, found: {found}. "
+                 "Set IG_USER_ID to choose one.")
+    return accounts[0]["id"]
+
+
 # ---------- account metrics ----------
 
-def account_metric_for_day(token, metric, day):
+def account_metric_for_day(token, account_id, metric, day):
     start = datetime(day.year, day.month, day.day, tzinfo=timezone.utc)
-    data = api_get("me/insights", token, metric=metric, period="day",
+    data = api_get(f"{account_id}/insights", token, metric=metric, period="day",
                    metric_type="total_value",
                    since=int(start.timestamp()),
                    until=int((start + timedelta(days=1)).timestamp()))
@@ -110,12 +125,12 @@ def day_window(day):
     return int(start.timestamp()), int((start + timedelta(days=1)).timestamp())
 
 
-def breakdown_for_day(token, metric, names, day):
+def breakdown_for_day(token, account_id, metric, names, day):
     since, until = day_window(day)
     last = None
     for name in names:  # Meta's docs are inconsistent about some breakdown names, so try each
         try:
-            d = api_get("me/insights", token, metric=metric, period="day", metric_type="total_value",
+            d = api_get(f"{account_id}/insights", token, metric=metric, period="day", metric_type="total_value",
                         breakdown=name, since=since, until=until)
             res = d["data"][0]["total_value"].get("breakdowns", [{}])[0].get("results", [])
             return {r["dimension_values"][0]: r.get("value", 0) for r in res}
@@ -124,11 +139,11 @@ def breakdown_for_day(token, metric, names, day):
     raise last
 
 
-def follower_estimates(token, current):
+def follower_estimates(token, account_id, current):
     """Rebuild past daily follower totals from the API's daily net-change series (last 30 days)."""
     end = now_utc()
     try:
-        d = api_get("me/insights", token, metric="follower_count", period="day",
+        d = api_get(f"{account_id}/insights", token, metric="follower_count", period="day",
                     since=int((end - timedelta(days=29)).timestamp()), until=int(end.timestamp()))
         values = d["data"][0]["values"]
     except Exception as e:
@@ -143,16 +158,16 @@ def follower_estimates(token, current):
     return est, raw
 
 
-def follows_for_day(token, day):
+def follows_for_day(token, account_id, day):
     """Raw follows-and-unfollows numbers. Meta does not document how the follow_type split maps to
     follows versus unfollows, so store the raw values and let the data show what they mean."""
     since, until = day_window(day)
     out = {}
-    d = api_get("me/insights", token, metric="follows_and_unfollows", period="day",
+    d = api_get(f"{account_id}/insights", token, metric="follows_and_unfollows", period="day",
                 metric_type="total_value", since=since, until=until)
     out["fu_total"] = d["data"][0]["total_value"].get("value", "")
     try:
-        res = breakdown_for_day(token, "follows_and_unfollows", ["follow_type"], day)
+        res = breakdown_for_day(token, account_id, "follows_and_unfollows", ["follow_type"], day)
         out["fu_follower"] = res.get("FOLLOWER", 0)
         out["fu_non_follower"] = res.get("NON_FOLLOWER", 0)
         out["fu_unknown"] = res.get("UNKNOWN", 0)
@@ -161,13 +176,13 @@ def follows_for_day(token, day):
     return out
 
 
-def collect_account(token, backfill=0):
-    me = api_get("me", token, fields="username,followers_count,media_count")
+def collect_account(token, account_id, backfill=0):
+    me = api_get(account_id, token, fields="username,followers_count,media_count")
     existing = {r["date"]: r for r in read_csv(DATA / "account_daily.csv")}
     fetched = iso(now_utc())
     today = now_utc().date()
     days = [today - timedelta(days=i) for i in range(max(backfill, 2) - 1, -1, -1)]
-    est, raw = follower_estimates(token, me.get("followers_count", 0)) if backfill > 2 else ({}, {})
+    est, raw = follower_estimates(token, account_id, me.get("followers_count", 0)) if backfill > 2 else ({}, {})
     for day in days:
         key = day.isoformat()
         is_recent = day >= today - timedelta(days=1)
@@ -181,7 +196,7 @@ def collect_account(token, backfill=0):
             row["follower_count"] = raw[key]
         if is_recent or row.get("fu_total") in (None, ""):
             try:
-                fu = follows_for_day(token, day)
+                fu = follows_for_day(token, account_id, day)
                 row.update(fu)
                 if day == today:
                     print(f"  follows_and_unfollows sample for {key}: {fu}")
@@ -191,7 +206,7 @@ def collect_account(token, backfill=0):
             if not is_recent and row.get(m) not in (None, ""):
                 continue  # backfill only fills gaps
             try:
-                row[m] = account_metric_for_day(token, m, day)
+                row[m] = account_metric_for_day(token, account_id, m, day)
             except Exception as e:  # one unsupported metric must not kill the run
                 print(f"  warn: account metric {m} for {key}: {e}", file=sys.stderr)
                 row.setdefault(m, "")
@@ -200,7 +215,7 @@ def collect_account(token, backfill=0):
             if not is_recent and row.get(cols[0]) not in (None, ""):
                 continue
             try:
-                res = breakdown_for_day(token, metric, names, day)
+                res = breakdown_for_day(token, account_id, metric, names, day)
                 if "FEED" in res:  # avoid double counting if both FEED and its subtypes come back
                     res.pop("POST", None)
                     res.pop("CAROUSEL_CONTAINER", None)
@@ -225,8 +240,8 @@ def parse_ts(ts):
     return datetime.strptime(ts.replace("+0000", "Z"), "%Y-%m-%dT%H:%M:%S%z")
 
 
-def collect_media(token):
-    data = api_get("me/media", token, limit=MAX_POSTS,
+def collect_media(token, account_id):
+    data = api_get(f"{account_id}/media", token, limit=MAX_POSTS,
                    fields="id,caption,media_type,media_product_type,permalink,timestamp,like_count,comments_count")
     posts = data.get("data", [])[:MAX_POSTS]
     media = {r["id"]: r for r in read_csv(DATA / "media.csv")}
@@ -261,7 +276,7 @@ def collect_media(token):
 
 # ---------- audience demographics ----------
 
-def collect_audience(token):
+def collect_audience(token, account_id):
     path = DATA / "audience.csv"
     rows = read_csv(path)
     today = now_utc().date().isoformat()
@@ -270,7 +285,7 @@ def collect_audience(token):
     new = []
     for b in ("country", "age", "gender"):
         try:
-            d = api_get("me/insights", token, metric="follower_demographics", period="lifetime",
+            d = api_get(f"{account_id}/insights", token, metric="follower_demographics", period="lifetime",
                         metric_type="total_value", breakdown=b, timeframe="this_month")
             res = d["data"][0]["total_value"]["breakdowns"][0]["results"]
             for r in sorted(res, key=lambda r: r.get("value", 0), reverse=True)[:15]:
@@ -280,14 +295,6 @@ def collect_audience(token):
     if new:
         write_csv(path, AUDIENCE_FIELDS, rows + new)
         print(f"audience: {len(new)} rows")
-
-
-# ---------- token refresh ----------
-
-def refresh_token(token):
-    d = api_get("https://graph.instagram.com/refresh_access_token", token,
-                grant_type="ig_refresh_token")
-    return d["access_token"]
 
 
 # ---------- demo data ----------
@@ -352,7 +359,6 @@ def make_demo():
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--demo", action="store_true")
-    ap.add_argument("--refresh-token", action="store_true")
     ap.add_argument("--backfill", type=int, default=0, help="also fill account stats for the last N days")
     args = ap.parse_args()
 
@@ -362,12 +368,10 @@ def main():
     token = os.environ.get("IG_TOKEN")
     if not token:
         sys.exit("IG_TOKEN is not set")
-    if args.refresh_token:
-        print(refresh_token(token))
-        return
-    collect_account(token, args.backfill)
-    collect_media(token)
-    collect_audience(token)
+    account_id = resolve_account_id(token)
+    collect_account(token, account_id, args.backfill)
+    collect_media(token, account_id)
+    collect_audience(token, account_id)
 
 
 if __name__ == "__main__":
